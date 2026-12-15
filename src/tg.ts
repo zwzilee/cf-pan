@@ -219,37 +219,72 @@ export async function updateJob(env: Env, id: string, patch: Partial<TgJob>): Pr
   await env.DB.prepare(`UPDATE tg_jobs SET ${cols.join(', ')} WHERE id = ?`).bind(...vals).run();
 }
 
+const PHASE_RANK: Record<string, number> = { done: 6, completing: 5, uploading: 4, downloading: 3, queued: 2, failed: 1 };
+
+function jobScore(j: any): number {
+  const rank = PHASE_RANK[String(j?.phase)] ?? 0;
+  return rank * 1e15 + Number(j?.bytes_done || 0);
+}
+
+function bestOf(rows: any[]): any {
+  let best = rows[0];
+  for (const r of rows) if (jobScore(r) > jobScore(best)) best = r;
+  return best;
+}
+
+/**
+ * 把同一个文件的重复 job 行压成一行。
+ *
+ * 为什么不能只按 chat_id+name+size 去重：探大小那步失败时 job 的 size 是 0，
+ * 而真正跑起来的那条是 689MB —— 两者 size 不同，旧逻辑就当成两个文件，
+ * 面板上于是出现「准备中 0 片」和「入库中 28/28」两条同名记录。
+ * 现在的规则：按 chat_id+name 分组；组里只有一个非零 size（或全是 0）时只留进度最靠前的一条，
+ * 真有同名不同大小的两个文件时按 size 分开各自保留，不会互相吃掉。
+ */
+function dedupeJobs(rows: any[]): any[] {
+  const groups = new Map<string, any[]>();
+  for (const r of rows) {
+    const key = String(r?.chat_id || '') + '\u0000' + String(r?.name || '');
+    const arr = groups.get(key);
+    if (arr) arr.push(r); else groups.set(key, [r]);
+  }
+  const out: any[] = [];
+  for (const arr of groups.values()) {
+    const sized = arr.filter((r) => Number(r?.size || 0) > 0);
+    if (!sized.length) { out.push(bestOf(arr)); continue; }
+    const sizes = new Set(sized.map((r) => Number(r.size)));
+    if (sizes.size === 1) { out.push(bestOf(arr)); continue; }
+    const bySize = new Map<number, any[]>();
+    for (const r of sized) {
+      const s = Number(r.size);
+      const a = bySize.get(s);
+      if (a) a.push(r); else bySize.set(s, [r]);
+    }
+    for (const a of bySize.values()) out.push(bestOf(a));
+  }
+  out.sort((a, b) => String(b.updated_at || b.created_at || '').localeCompare(String(a.updated_at || a.created_at || '')));
+  return out;
+}
+
 export async function listJobs(env: Env, limit = 50): Promise<TgJob[]> {
-  // 同一个文件（chat_id+name+size）多次重试/续传只会产生多条 job 行；
-  // 这里按「每个文件只保留最近一条」去重，历史表格不再出现重复格子。
+  // 取足够多的原始行再在内存里去重：单个文件的重试行数是常数级，几千行以内完全够用。
   const r = await env.DB.prepare(
-    `SELECT * FROM tg_jobs t
-     WHERE t.created_at = (
-       SELECT MAX(x.created_at) FROM tg_jobs x
-       WHERE x.chat_id = t.chat_id AND x.name = t.name AND x.size = t.size
-     )
-     ORDER BY t.created_at DESC LIMIT ?`,
-  ).bind(limit).all<any>();
-  return (r.results || []) as TgJob[];
+    'SELECT * FROM tg_jobs ORDER BY created_at DESC LIMIT ?',
+  ).bind(Math.max(limit * 20, 400)).all<any>();
+  return dedupeJobs((r.results || []) as any[]).slice(0, limit) as TgJob[];
 }
 
 export async function jobStats(env: Env): Promise<{ queued: number; active: number; done: number; failed: number; total: number; bytesDone: number }> {
-  // 统计同样按「每个文件一条」去重，避免重试/续传把计数和累计入库撑虚。
-  const rows = await env.DB.prepare(
-    `SELECT t.phase, t.size, t.bytes_done FROM tg_jobs t
-     WHERE t.created_at = (
-       SELECT MAX(x.created_at) FROM tg_jobs x
-       WHERE x.chat_id = t.chat_id AND x.name = t.name AND x.size = t.size
-     )`,
-  ).all<any>();
-  const rs = (rows.results || []) as any[];
+  // 统计跟列表用同一套去重，避免重试/续传把计数和累计入库撑虚，也避免两处口径不一致。
+  const rows = await env.DB.prepare('SELECT phase, size, bytes_done, chat_id, name, created_at, updated_at FROM tg_jobs ORDER BY created_at DESC LIMIT 4000').all<any>();
+  const rs = dedupeJobs((rows.results || []) as any[]);
   const g = (p: string) => rs.filter((x) => x.phase === p).length;
   const total = rs.length;
   // 累计入库 = 所有已完成文件的真实大小之和（bytes_done 在 done 时不一定是整个文件，用 size 更准）
   const bytesDone = rs.filter((x) => x.phase === 'done').reduce((a, x) => a + Number(x.size || 0), 0);
   return {
     queued: g('queued'),
-    active: g('downloading') + g('uploading'),
+    active: g('downloading') + g('uploading') + g('completing'),
     done: g('done'),
     failed: g('failed'),
     total,
@@ -263,17 +298,12 @@ export async function jobStats(env: Env): Promise<{ queued: number; active: numb
  * 面板侧直接取 upload_history 每行（upload_id 唯一）。
  */
 export async function listUploadHistory(env: Env, limit = 100): Promise<any[]> {
-  // TG：每文件一条
+  // TG：每文件一条（跟面板/统计用同一套去重，避免「0 字节占位行 + 真文件」显示成两条）
   const tgRows = await env.DB.prepare(
-    `SELECT t.* FROM tg_jobs t
-     WHERE t.created_at = (
-       SELECT MAX(x.created_at) FROM tg_jobs x
-       WHERE x.chat_id = t.chat_id AND x.name = t.name AND x.size = t.size
-     )
-     ORDER BY t.created_at DESC LIMIT ?`,
-  ).bind(limit).all<any>().catch(() => ({ results: [] }));
+    'SELECT * FROM tg_jobs ORDER BY created_at DESC LIMIT ?',
+  ).bind(Math.max(limit * 10, 400)).all<any>().catch(() => ({ results: [] }));
   const out: any[] = [];
-  for (const j of (tgRows.results || []) as any[]) {
+  for (const j of dedupeJobs((tgRows.results || []) as any[]).slice(0, limit)) {
     out.push({
       src: 'tg', id: j.id, name: j.name, size: Number(j.size || 0),
       phase: j.phase, chunks_done: j.chunks_done, chunks_total: j.chunks_total,
@@ -486,11 +516,15 @@ export async function handleTgUpdate(env: Env, update: any): Promise<any> {
     info = await tgApi(cfg.botToken, 'getFile', { file_id: picked.fileId }, cfg.apiBase);
   } catch (e: any) {
     const m = String(e?.message || e);
+    // 这两条早退以前不写 job 状态，任务就永远挂在「准备中」——
+    // 面板上那批 2026-11-28 的僵尸进度就是这么来的。
+    if (jobId) await updateJob(env, jobId, { phase: 'failed', error: 'getFile 失败：' + m }).catch(() => {});
     await reply(`❌ 存入失败（拉取文件）：${m}\n（云 API 对超过 20MB 的文件会直接拒掉，大文件请确保走本地 Bot API）`);
     return { ok: true, skipped: 'getFile failed', error: m };
   }
   const filePath = info.file_path as string;
   if (!filePath) {
+    if (jobId) await updateJob(env, jobId, { phase: 'failed', error: 'getFile 没返回 file_path（机器人令牌或本地 Bot API 有问题）' }).catch(() => {});
     await reply('❌ 存入失败：getFile 没返回 file_path');
     return { ok: true, skipped: 'no file_path' };
   }
@@ -974,8 +1008,18 @@ export async function resumeJob(env: Env, jobId: string): Promise<{ ok: boolean;
   for (let i = 0; i < total; i++) if (!have.has(i)) missing.push(i);
 
   if (missing.length === 0) {
-    const done = await completeUpload(env, uploadId);
-    await updateJob(env, jobId, { phase: 'done', chunks_done: total, bytes_done: size, file_id: done.fileId }).catch(() => {});
+    // 片齐了。completeUpload 可能因为并发批次已经把会话删掉而抛错，
+    // 这一路不能把异常抛给调用方（会让续传接口 500、job 继续卡着），先对账再决定。
+    let done: { fileId: string } | null = null;
+    try {
+      done = await completeUpload(env, uploadId);
+    } catch (e: any) {
+      const fixed = await reconcileJobDone(env, jobId, uploadId).catch(() => false);
+      if (fixed) return { ok: true, missing: 0, batches: 0, done: true };
+      await updateJob(env, jobId, { phase: 'failed', error: '分片已齐但合并失败：' + String(e?.message || e) }).catch(() => {});
+      return { ok: false, missing: 0, batches: 0, error: '合并失败：' + String(e?.message || e) };
+    }
+    await updateJob(env, jobId, { phase: 'done', chunks_done: total, bytes_done: size, file_id: done.fileId, error: null }).catch(() => {});
     return { ok: true, missing: 0, batches: 0, done: true };
   }
 
@@ -1040,6 +1084,67 @@ export async function watchdogResume(env: Env, chatId: string): Promise<void> {
     }
     await resumeJob(env, id).catch(() => {});
   }
+}
+
+/**
+ * 全局自愈扫描：不再依赖 Queue 的延时 watchdog（消息会过期、消费端也可能没挂上，
+ * 2026-11-28 那批 job 就是这样在「准备中」趴了半个多月）。
+ * 每次面板拉进度时顺手扫一遍未完成的任务，成本可控，效果是打开页面就自愈。
+ *
+ * 规则：
+ *   · queued 且没有上传会话，超过 10 分钟 → 判失败并说清原因（准备阶段就死了，无法续传）
+ *   · 有上传会话但会话已消失（已被别的批次完成）→ 对账补 done
+ *   · completing 卡住超过 5 分钟（claim 了却没写成）→ 先对账，对不上就退回 uploading 重试
+ *   · downloading/uploading 超过 15 分钟没有任何进度更新 → 补发缺失分片；补不动就判失败
+ * 返回本次被动过的任务数。
+ */
+export async function sweepStaleJobs(env: Env): Promise<number> {
+  const now = Date.now();
+  const rows = await env.DB.prepare(
+    `SELECT id, upload_id, phase, size, chunks_done, chunks_total, created_at, updated_at
+     FROM tg_jobs WHERE phase IN ('queued','downloading','uploading','completing')
+     ORDER BY created_at ASC LIMIT 40`,
+  ).all<any>();
+  const list = (rows.results || []) as any[];
+  if (!list.length) return 0;
+  let touched = 0;
+  for (const j of list) {
+    const id = String(j.id);
+    const phase = String(j.phase);
+    const uploadId = j.upload_id ? String(j.upload_id) : '';
+    const age = now - Date.parse(j.updated_at || j.created_at || '0');
+    try {
+      if (uploadId) {
+        // 会话没了 = 其实已经入库，只是没抢到 done 回写
+        if (await reconcileJobDone(env, id, uploadId)) { touched++; continue; }
+      }
+      if (phase === 'queued' && !uploadId) {
+        if (age > 10 * 60 * 1000) {
+          await updateJob(env, id, { phase: 'failed', error: '未能建立下载会话（准备阶段就中断了：机器人令牌或本地 Bot API 没取到文件），请重新发送该文件' });
+          touched++;
+        }
+        continue;
+      }
+      if (phase === 'completing') {
+        if (age > 5 * 60 * 1000) {
+          // claim 之后没写成：退回 uploading，让后续批次/续传重新收尾
+          await env.DB.prepare(`UPDATE tg_jobs SET phase='uploading', updated_at=? WHERE id=? AND phase='completing'`)
+            .bind(new Date().toISOString(), id).run().catch(() => {});
+          touched++;
+        }
+        continue;
+      }
+      // downloading / uploading：长时间零进度
+      if (age > 15 * 60 * 1000) {
+        const r = await resumeJob(env, id).catch((e: any) => ({ ok: false, missing: 0, batches: 0, error: String(e?.message || e) }));
+        if (!r?.ok) {
+          await updateJob(env, id, { phase: 'failed', error: '任务停滞（长时间没有进度）：' + String((r as any)?.error || '未知原因') + '，请重新发送该文件' });
+        }
+        touched++;
+      }
+    } catch { /* 单条失败不影响其它 */ }
+  }
+  return touched;
 }
 
 export interface TgChannel {

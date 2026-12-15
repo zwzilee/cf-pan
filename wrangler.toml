@@ -37,11 +37,11 @@ TRASH_KEEP_HOURS = "24"
 [[d1_databases]]
 binding = "DB"
 database_name = "pan_r2"
-database_id = "22b7a53e-4526-4f50-9ea2-3abd9a55e7db"
+database_id = "REPLACE_WITH_YOUR_D1_ID"
 
 [[kv_namespaces]]
 binding = "KV"
-id = "7f86393a862e4994ae8bee814659b96c"
+id = "REPLACE_WITH_YOUR_KV_ID"
 
 # TG 大文件异步队列：webhook 立即返回，真正下载+入库在 consumer 里跑（最长 15 分钟）
 [[queues.producers]]

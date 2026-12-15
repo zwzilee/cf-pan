@@ -31,6 +31,7 @@ import {
   listJobs,
   listUploadHistory,
   jobStats,
+  sweepStaleJobs,
 } from './tg';
 import {
   createSheet,
@@ -139,6 +140,10 @@ export default {
     console.log(`stale uploads dropped: ${up.uploads}`);
     await setSetting(env, 'last_trash_sweep', new Date().toISOString());
     console.log(`trash expired: ${tr.files} files / ${tr.folders} folders (keep ${tr.hours}h)`);
+    // 每小时兜底自愈一次：把趴在「准备中/入库中」不动的 TG 任务对账、补传或判失败。
+    // 面板也会触发同一次扫描，但用户不开页面时靠这里保证不会无限期挂住。
+    const tgFixed = await sweepStaleJobs(env).catch(() => 0);
+    if (tgFixed) console.log(`tg jobs swept: ${tgFixed}`);
     ctx.waitUntil(Promise.resolve());
   },
   // TG 大文件队列消费者：真正做「getFile → 从 tgfile 分片下载 → 分片存网盘 → 回执」。
@@ -1700,8 +1705,17 @@ async function tgChannelsHandler(req: Request, env: Env): Promise<Response> {
   return json({ ok: true, channels: await listChannels(env) });
 }
 
+// 面板每 2 秒拉一次进度，自愈扫描没必要跟着跑那么勤：每个 isolate 15 秒最多扫一次。
+let lastSweepAt = 0;
+
 async function tgProgressHandler(req: Request, env: Env): Promise<Response> {
   await requireAdmin(req, env);
+  // 顺手自愈：把趴在「准备中/入库中」不动的任务对账、补传或判失败，
+  // 这样用户只要打开这个面板，卡住的进度自己就清了（不再只靠 Queue 延时消息）。
+  if (Date.now() - lastSweepAt > 15 * 1000) {
+    lastSweepAt = Date.now();
+    await sweepStaleJobs(env).catch(() => 0);
+  }
   return json({ ok: true, stats: await jobStats(env), jobs: await listJobs(env, 80) });
 }
 
