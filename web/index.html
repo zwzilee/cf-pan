@@ -429,18 +429,34 @@ const state = {
 
 /* ---------- 基础 ---------- */
 async function api(path, opts = {}) {
-  const res = await fetch(path, {
-    ...opts,
-    headers: { ...(opts.body && !(opts.body instanceof ArrayBuffer) ? { 'Content-Type': 'application/json' } : {}), ...(opts.headers || {}) },
-    credentials: 'same-origin',
-  });
-  const ct = res.headers.get('Content-Type') || '';
-  if (!res.ok) {
-    let msg = res.status + '';
-    try { msg = ct.includes('json') ? (await res.json()).error || msg : await res.text(); } catch {}
-    const e = new Error(msg); e.status = res.status; throw e;
+  // timeoutMs：请求挂了（断网、代理吞包、服务端不响应）也要在有限时间内失败，
+  // 否则那条 Promise 永远 pending，上传面板就永远显示「上传中」。
+  const { timeoutMs, ...rest } = opts;
+  let timer = null, ctl = null;
+  if (timeoutMs && !rest.signal && typeof AbortController === 'function') {
+    ctl = new AbortController();
+    rest.signal = ctl.signal;
+    timer = setTimeout(() => { try { ctl.abort(); } catch (e) {} }, timeoutMs);
   }
-  return ct.includes('json') ? res.json() : res;
+  try {
+    const res = await fetch(path, {
+      ...rest,
+      headers: { ...(rest.body && !(rest.body instanceof ArrayBuffer) ? { 'Content-Type': 'application/json' } : {}), ...(rest.headers || {}) },
+      credentials: 'same-origin',
+    });
+    const ct = res.headers.get('Content-Type') || '';
+    if (!res.ok) {
+      let msg = res.status + '';
+      try { msg = ct.includes('json') ? (await res.json()).error || msg : await res.text(); } catch {}
+      const e = new Error(msg); e.status = res.status; throw e;
+    }
+    return ct.includes('json') ? res.json() : res;
+  } catch (e) {
+    if (ctl && ctl.signal.aborted) throw new Error(`超时：${Math.round(timeoutMs / 1000)} 秒没有响应`);
+    throw e;
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
 }
 function toast(msg, kind = '') {
   const t = el(`<div class="toast ${kind}">${esc(msg)}</div>`);
@@ -1222,41 +1238,56 @@ async function queueFiles(files) {
   if (!files.length) return;
   for (const f of files) {
     if (!f.__uid) f.__uid = 'u' + Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
-    upStateAdd(f.__uid, f.name, f.size);
+    const ctl = new AbortController();
+    upStateAdd(f.__uid, f.name, f.size, () => ctl.abort());
     try {
-      await uploadOne(f, (pct, info) => { upStatePct(f.__uid, pct, info); });
+      await uploadOne(f, (pct, info) => { upStatePct(f.__uid, pct, info); }, undefined, ctl.signal);
       upStateDone(f.__uid);
     } catch (e) {
-      upStateFail(f.__uid, e.message || String(e));
+      upStateFail(f.__uid, (e && e.message) || String(e));
     }
   }
   upAggRefresh();
 }
 /* ---- 面板上传进度：与 TG 进度一起汇总到上传页 ---- */
 let upState = {};
-function upStateAdd(uid, name, size) { upState[uid] = { uid, name, size, pct: 0, done: false, fail: '', rate: 0, t0: Date.now() }; upPanelPaint(); }
-function upStatePct(uid, pct, info) { const u = upState[uid]; if (u) { u.pct = pct; if (info && info.rate) u.rate = info.rate; upPanelPaint(); } }
+function upStateAdd(uid, name, size, cancel) { upState[uid] = { uid, name, size, pct: 0, done: false, fail: '', rate: 0, t0: Date.now(), cancel: cancel || null, lastTick: Date.now() }; upPanelPaint(); }
+function upStatePct(uid, pct, info) { const u = upState[uid]; if (u) { u.pct = pct; u.lastTick = Date.now(); if (info && info.rate) u.rate = info.rate; upPanelPaint(); } }
 function upStateDone(uid) { const u = upState[uid]; if (u) { u.done = true; u.pct = 100; u.rate = 0; upPanelPaint(); } }
 function upStateFail(uid, msg) { const u = upState[uid]; if (u) { u.done = true; u.fail = msg || '失败'; u.rate = 0; upPanelPaint(); } }
+function upStateCancel(uid) {
+  const u = upState[uid];
+  if (!u || u.done) return;
+  try { if (u.cancel) u.cancel(); } catch (e) {}
+  upStateFail(uid, '已取消（已传分片会在 24 小时内自动退掉，不是卡住）');
+}
 function upPanelPaint() {
   const box = document.getElementById('upAgg');
   if (!box) return;
   const list = Object.values(upState);
   if (!list.length) { box.innerHTML = '<div class="mut" style="padding:4px 0">当前没有面板上传任务。</div>'; return; }
   const [c1, c2] = lvlTier(0);
+  // 有活的就两秒自刷一次，用来把「超过 45 秒没有任何进展」标出来（请求卡死时面板不会再收到回调）
+  if (list.some((u) => !u.done)) setTimeout(() => { try { upPanelPaint(); } catch (e) {} }, 2000);
   box.innerHTML = list.map((u) => {
     const pct = Math.max(0, Math.min(100, u.done && !u.fail ? 100 : u.pct));
     const [a, b] = u.fail ? ['#ef4444', '#f97316'] : lvlTier(pct);
     const bar = `background:linear-gradient(90deg,${a},${b})`;
+    const idle = !u.done ? Math.round((Date.now() - (u.lastTick || u.t0)) / 1000) : 0;
+    const stalled = !u.done && idle >= 45;
     const sub = u.fail ? '失败：' + esc(u.fail)
-      : (u.done ? '已完成' : '上传中 · ' + bytes(u.size) + (u.rate ? ' · ⚡ ' + rateStr(u.rate) : ''));
-    const ico = u.fail ? '❌' : (u.done ? '✅' : '⬆️');
-    const pcol = u.fail ? '#ef4444' : (u.done ? '#5fe0a8' : a);
+      : (u.done ? '已完成'
+        : (stalled ? `已 ${idle} 秒没有进展 · 多半断了，点取消或刷新页面后「继续」`
+          : '上传中 · ' + bytes(u.size) + (u.rate ? ' · ⚡ ' + rateStr(u.rate) : '')));
+    const ico = u.fail ? '❌' : (u.done ? '✅' : (stalled ? '⚠️' : '⬆️'));
+    const pcol = u.fail ? '#ef4444' : (u.done ? '#5fe0a8' : (stalled ? '#f59e0b' : a));
+    const act = u.done ? '' : `<button class="btn ghost sm" onclick="upStateCancel('${u.uid}')">取消</button>`;
     return `<div class="dl-row" style="grid-template-columns:1fr;gap:8px">
     <div class="row" style="justify-content:space-between;gap:10px;align-items:center">
       <div class="nm" style="gap:10px"><span class="ico">${ico}</span>
         <div class="t"><b>${esc(u.name)}</b><small>${sub}</small></div></div>
-      <div style="font-weight:650;font-size:15px;min-width:44px;text-align:right;color:${pcol}">${u.done && !u.fail ? '100' : pct}%</div></div>
+      <div class="row" style="gap:8px;align-items:center">${act}
+      <div style="font-weight:650;font-size:15px;min-width:44px;text-align:right;color:${pcol}">${u.done && !u.fail ? '100' : pct}%</div></div></div>
     <div style="height:8px;border-radius:99px;background:#0b101a;overflow:hidden"><i style="display:block;height:100%;width:${u.done && !u.fail ? 100 : pct}%;border-radius:99px;${bar};transition:width .3s"></i></div>
   </div>`;
   }).join('');
@@ -1311,7 +1342,7 @@ async function encKeyFor(salt, folderId) {
 }
 
 /* 上传一个文件：支持加密目录 + 断点续传（分片进度记在 localStorage） */
-async function uploadOne(file, onProgress, resume) {
+async function uploadOne(file, onProgress, resume, signal) {
   let chunkSize = resume ? resume.chunkSize : chooseChunk(file.size);
   const folderId = resume ? (resume.folderId ?? null) : state.folder;
   const salt = resume ? (resume.salt || null) : folderSalt();
@@ -1326,6 +1357,7 @@ async function uploadOne(file, onProgress, resume) {
   else {
     const r = await api('/api/upload/init', {
       method: 'POST',
+      timeoutMs: 30000,
       body: JSON.stringify({
         name: file.name, size: declaredSize, folderId, chunkSize,
         enc: salt ? 1 : 0, encMeta: salt ? JSON.stringify({ salt, v: 1, chunks }) : null,
@@ -1346,11 +1378,27 @@ async function uploadOne(file, onProgress, resume) {
   const worker = async () => {
     while (idxs.length) {
       const i = idxs.shift();
+      if (signal && signal.aborted) throw new Error('已取消');
       const raw = await file.slice(i * chunkSize, Math.min(file.size, (i + 1) * chunkSize)).arrayBuffer();
       const body = key ? await encChunk(key, raw, salt, i) : raw;
-      const r = await api(`/api/upload/${uploadId}/chunk/${i}`, {
-        method: 'PUT', body, headers: { 'Content-Type': 'application/octet-stream' },
-      });
+      // 单片 90 秒还没响应就判失败重试（大分片慢网也够用）；两次都不行才算这个文件挂了
+      let r = null, lastErr = null;
+      for (let attempt = 0; attempt < 2; attempt++) {
+        if (signal && signal.aborted) throw new Error('已取消');
+        try {
+          r = await api(`/api/upload/${uploadId}/chunk/${i}`, {
+            method: 'PUT', body, headers: { 'Content-Type': 'application/octet-stream' },
+            timeoutMs: 90000, signal: signal || undefined,
+          });
+          lastErr = null;
+          break;
+        } catch (e) {
+          lastErr = e;
+          if (signal && signal.aborted) throw e;
+          if (attempt === 0) { await new Promise((ok) => setTimeout(ok, 1000)); continue; }
+        }
+      }
+      if (lastErr) throw new Error(`第 ${i + 1}/${chunksCount} 片失败：${lastErr.message}`);
       if (r && r.dedup) saved += r.saved || 0;
       done.add(i);
       sentBytes += raw.byteLength;
@@ -1359,8 +1407,17 @@ async function uploadOne(file, onProgress, resume) {
       emit();
     }
   };
-  await Promise.all(Array.from({ length: Math.min(CONCURRENCY, Math.max(1, chunksCount)) }, worker));
-  const comp = await api(`/api/upload/${uploadId}/complete`, { method: 'POST', body: '{}' });
+  try {
+    await Promise.all(Array.from({ length: Math.min(CONCURRENCY, Math.max(1, chunksCount)) }, worker));
+  } catch (e) {
+    // 用户主动取消：立刻把服务端会话也退掉，已传分片当场上账，不用等 24 小时
+    if (signal && signal.aborted) {
+      try { await api(`/api/upload/${uploadId}`, { method: 'DELETE', timeoutMs: 15000 }); } catch (e2) {}
+      qDel(uploadId);
+    }
+    throw e;
+  }
+  const comp = await api(`/api/upload/${uploadId}/complete`, { method: 'POST', body: '{}', timeoutMs: 120000 });
   qDel(uploadId);
   if (saved > 0) toast(`命中去重，省了 ${bytes(saved)}`, 'ok');
   if (comp && comp.fileId && /\.(png|jpe?g|gif|webp|bmp|avif)$/i.test(file.name) && !salt) {
@@ -1445,8 +1502,12 @@ function resumePick(uploadId) {
     const f = inp.files[0];
     if (!f) return;
     if (f.size !== rec.size || f.name !== rec.name) { toast('要选同一个文件（名字和大小要一致）', 'err'); return; }
-    await uploadOne(f, (p) => toast(`续传 ${p}%`, 'ok'), rec);
-    toast('续传完成', 'ok'); go('files');
+    try {
+      await uploadOne(f, (p) => toast(`续传 ${p}%`, 'ok'), rec);
+      toast('续传完成', 'ok'); go('files');
+    } catch (e) {
+      toast('续传中断：' + ((e && e.message) || e) + '（进度已保存，可再点「继续」）', 'err');
+    }
   };
   inp.click();
 }
