@@ -12,7 +12,7 @@ import { checkLoginAllowed, clearLoginFailures, clientIp, MAX_ACCOUNT_FAILS, MAX
 import { listVisits, logVisit, lockStatus, pruneVisits, summarizeVisits } from './visit';
 import { clearAuthCookies, GUEST_TTL, publicSecret, readAccess, requireAdmin, requireAny, isManager } from './roles';
 import { createApiToken, listApiTokens, revokeApiToken, setApiTokenEnabled } from './tokens';
-import { auditAllByKeyHandler, auditByKeyHandler, auditHandler, gcHandler } from './reconcile';
+import { auditAllByKeyHandler, auditByKeyHandler, auditHandler, gcHandler, sweepStorage } from './reconcile';
 import {
   deleteTgWebhook,
   getTgConfig,
@@ -145,6 +145,16 @@ export default {
     // 面板也会触发同一次扫描，但用户不开页面时靠这里保证不会无限期挂住。
     const tgFixed = await sweepStaleJobs(env).catch(() => 0);
     if (tgFixed) console.log(`tg jobs swept: ${tgFixed}`);
+    // 存储对账兜底：删除接口里 s3Delete 失败是被吞的，靠这里每小时把「R2 有、D1 没引用」
+    // 的孤儿对象补删掉，顺带按 chunks 重算各账号 used_bytes。年龄闸门在 gcAccount 里。
+    const sweep = await sweepStorage(env, { delete: true, maxPerAccount: 100 }).catch(() => null);
+    if (sweep) {
+      await setSetting(env, 'last_storage_sweep', JSON.stringify(sweep));
+      if (sweep.deleted || sweep.orphans || sweep.errors)
+        console.log(
+          `storage swept: ${sweep.accounts} accts, orphans=${sweep.orphans} deleted=${sweep.deleted} (${sweep.deletedBytes}B), missing=${sweep.missing}, errors=${sweep.errors}`,
+        );
+    }
     ctx.waitUntil(Promise.resolve());
   },
   // TG 大文件队列消费者：真正做「getFile → 从 tgfile 分片下载 → 分片存网盘 → 回执」。

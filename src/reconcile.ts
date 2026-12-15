@@ -184,9 +184,61 @@ export async function auditByKeyHandler(req: Request, env: Env, id: number): Pro
   return json({ ok: !r.err, ...r });
 }
 
-/** 一次把所有账号都体检一遍（运维旁路用） */
+export interface SweepResult {
+  accounts: number;
+  orphans: number;
+  missing: number;
+  deleted: number;
+  deletedBytes: number;
+  errors: number;
+  at: string;
+}
+
+/**
+ * 定时对账：把每个启用账号都体检一遍，孤儿超过 0 就按年龄闸门清掉。
+ * 删除路径里 s3Delete 失败是被吞掉的（不能让一次删除失败卡住用户操作），
+ * 所以真正保证「文件删了桶里也删了」的是这里——每小时跑一次，漏下的当场补删。
+ */
+export async function sweepStorage(
+  env: Env,
+  opts: { delete?: boolean; maxPerAccount?: number } = {},
+): Promise<SweepResult> {
+  const doDelete = opts.delete !== false;
+  const max = Math.max(1, Math.min(500, opts.maxPerAccount ?? 100));
+  const out: SweepResult = {
+    accounts: 0,
+    orphans: 0,
+    missing: 0,
+    deleted: 0,
+    deletedBytes: 0,
+    errors: 0,
+    at: new Date().toISOString(),
+  };
+  const { results } = await env.DB.prepare('SELECT id FROM accounts WHERE enabled = 1 ORDER BY id').all<any>();
+  for (const row of results as any[]) {
+    const id = Number(row.id);
+    try {
+      const r = await gcAccount(env, id, { delete: doDelete, max });
+      out.accounts += 1;
+      out.orphans += r.orphanCount;
+      out.missing += r.missingCount;
+      out.deleted += r.deleted;
+      out.deletedBytes += r.deletedBytes;
+    } catch {
+      out.errors += 1;
+    }
+  }
+  return out;
+}
+
+/** 一次把所有账号都体检一遍（运维旁路用）；POST {delete:true} 直接跑一轮对账 */
 export async function auditAllByKeyHandler(req: Request, env: Env): Promise<Response> {
   if (!keyOk(req, env)) throw new HttpError(404, 'not found');
+  if (req.method === 'POST') {
+    const b = await req.json<any>().catch(() => ({}));
+    const r = await sweepStorage(env, { delete: b?.delete === true, maxPerAccount: Number(b?.max || 100) });
+    return json({ ok: true, sweep: r });
+  }
   const { results } = await env.DB.prepare('SELECT id FROM accounts ORDER BY id').all<any>();
   const out = [];
   for (const row of results as any[]) {
