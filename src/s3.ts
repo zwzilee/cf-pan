@@ -58,3 +58,50 @@ export async function s3HeadBucket(a: Account): Promise<boolean> {
   });
   return res.ok;
 }
+
+export interface R2ObjectInfo {
+  key: string;
+  size: number;
+  lastModified: string;
+}
+
+/**
+ * 列出整个桶的对象（ListObjectsV2 自动翻页）。
+ * 只给体检/清理孤儿用，别在请求主链路上随手调。
+ */
+export async function s3List(a: Account, maxPages = 50): Promise<R2ObjectInfo[]> {
+  const out: R2ObjectInfo[] = [];
+  let token = '';
+  for (let page = 0; page < maxPages; page++) {
+    const url = new URL(`https://${a.account_id}.r2.cloudflarestorage.com/${encodeURIComponent(a.bucket)}`);
+    url.searchParams.set('list-type', '2');
+    url.searchParams.set('max-keys', '1000');
+    if (token) url.searchParams.set('continuation-token', token);
+    const res = await clientFor(a).fetch(url.toString());
+    if (!res.ok) throw new Error(`S3 LIST ${res.status}: ${(await res.text()).slice(0, 200)}`);
+    const xml = await res.text();
+    for (const m of xml.matchAll(/<Contents>([\s\S]*?)<\/Contents>/g)) {
+      const blk = m[1];
+      const key = /<Key>([\s\S]*?)<\/Key>/.exec(blk)?.[1];
+      if (!key) continue;
+      out.push({
+        key: decodeXml(key),
+        size: Number(/<Size>(\d+)<\/Size>/.exec(blk)?.[1] || 0),
+        lastModified: /<LastModified>([\s\S]*?)<\/LastModified>/.exec(blk)?.[1] || '',
+      });
+    }
+    if (!/<IsTruncated>true<\/IsTruncated>/.test(xml)) break;
+    token = decodeXml(/<NextContinuationToken>([\s\S]*?)<\/NextContinuationToken>/.exec(xml)?.[1] || '');
+    if (!token) break;
+  }
+  return out;
+}
+
+function decodeXml(s: string): string {
+  return s
+    .replace(/&amp;/g, '&')
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&quot;/g, '"')
+    .replace(/&#39;/g, "'");
+}

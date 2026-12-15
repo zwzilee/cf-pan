@@ -12,6 +12,7 @@ import { checkLoginAllowed, clearLoginFailures, clientIp, MAX_ACCOUNT_FAILS, MAX
 import { listVisits, logVisit, lockStatus, pruneVisits, summarizeVisits } from './visit';
 import { clearAuthCookies, GUEST_TTL, publicSecret, readAccess, requireAdmin, requireAny, isManager } from './roles';
 import { createApiToken, listApiTokens, revokeApiToken, setApiTokenEnabled } from './tokens';
+import { auditAllByKeyHandler, auditByKeyHandler, auditHandler, gcHandler } from './reconcile';
 import {
   deleteTgWebhook,
   getTgConfig,
@@ -318,6 +319,14 @@ async function route(req: Request, env: Env, ctx?: ExecutionContext): Promise<Re
     return await updateAccountHandler(req, env, Number(seg[2]));
   if (seg[0] === 'api' && seg[1] === 'accounts' && seg[2] && m === 'DELETE')
     return await deleteAccountHandler(req, env, Number(seg[2]));
+  if (seg[0] === 'api' && seg[1] === 'accounts' && seg[2] && seg[3] === 'audit' && m === 'GET')
+    return await auditHandler(req, env, Number(seg[2]));
+  if (seg[0] === 'api' && seg[1] === 'accounts' && seg[2] && seg[3] === 'gc' && m === 'POST')
+    return await gcHandler(req, env, Number(seg[2]));
+  if (seg[0] === 'api' && seg[1] === 'audit' && !seg[2])
+    return await auditAllByKeyHandler(req, env);
+  if (seg[0] === 'api' && seg[1] === 'audit' && seg[2])
+    return await auditByKeyHandler(req, env, Number(seg[2]));
 
   // ================= 管理员：分享列表 =================
   if (p === '/api/shares' && m === 'GET') return await listSharesHandler(req, env);

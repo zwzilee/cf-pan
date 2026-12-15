@@ -84,12 +84,16 @@ export async function putChunk(env: Env, uploadId: string, idx: number, body: Ar
   // ① 命中已有内容 → 只加引用，不占新空间
   const hit = await env.DB.prepare('SELECT * FROM blobs WHERE hash = ? AND size = ?').bind(hash, size).first<any>();
   if (hit) {
-    await env.DB.batch([
-      env.DB.prepare('UPDATE blobs SET refs = refs + 1 WHERE hash = ?').bind(hash),
-      env.DB.prepare(
-        'INSERT INTO chunks (file_id, idx, hash, account_id, bucket, object_key, size, etag, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
-      ).bind(uploadId, idx, hash, hit.account_id, hit.bucket, hit.object_key, size, hit.etag, nowISO()),
-    ]);
+    await env.DB.prepare('UPDATE blobs SET refs = refs + 1 WHERE hash = ?').bind(hash).run();
+    const ins = await env.DB.prepare(
+      'INSERT OR IGNORE INTO chunks (file_id, idx, hash, account_id, bucket, object_key, size, etag, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
+    ).bind(uploadId, idx, hash, hit.account_id, hit.bucket, hit.object_key, size, hit.etag, nowISO()).run();
+    if (!ins.meta.changes) {
+      // 并发重复投递：这一片已经被另一条通道写进去了，把刚才多加的引用退掉
+      await env.DB.prepare('UPDATE blobs SET refs = MAX(0, refs - 1) WHERE hash = ?').bind(hash).run().catch(() => {});
+      const cur = await env.DB.prepare('SELECT etag FROM chunks WHERE file_id = ? AND idx = ?').bind(uploadId, idx).first<any>().catch(() => null);
+      return { ok: true, skipped: true, etag: cur?.etag ?? hit.etag };
+    }
     return { ok: true, dedup: true, hash, saved: size, etag: hit.etag };
   }
 
@@ -107,14 +111,19 @@ export async function putChunk(env: Env, uploadId: string, idx: number, body: Ar
     throw e;
   }
 
-  await env.DB.batch([
-    env.DB.prepare(
-      'INSERT OR IGNORE INTO blobs (hash, size, account_id, bucket, object_key, etag, refs, created_at) VALUES (?, ?, ?, ?, ?, ?, 1, ?)',
-    ).bind(hash, size, acct.id, acct.bucket, objectKey, etag, nowISO()),
-    env.DB.prepare(
-      'INSERT INTO chunks (file_id, idx, hash, account_id, bucket, object_key, size, etag, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
-    ).bind(uploadId, idx, hash, acct.id, acct.bucket, objectKey, size, etag, nowISO()),
-  ]);
+  await env.DB.prepare(
+    'INSERT INTO blobs (hash, size, account_id, bucket, object_key, etag, refs, created_at) VALUES (?, ?, ?, ?, ?, ?, 1, ?) ON CONFLICT(hash) DO UPDATE SET refs = refs + 1',
+  ).bind(hash, size, acct.id, acct.bucket, objectKey, etag, nowISO()).run();
+  const ins = await env.DB.prepare(
+    'INSERT OR IGNORE INTO chunks (file_id, idx, hash, account_id, bucket, object_key, size, etag, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
+  ).bind(uploadId, idx, hash, acct.id, acct.bucket, objectKey, size, etag, nowISO()).run();
+  if (!ins.meta.changes) {
+    // 同一片被并发写了两遍：对象键是按内容寻址的，不会多占对象，但引用和额度要退回去
+    await env.DB.prepare('UPDATE blobs SET refs = MAX(0, refs - 1) WHERE hash = ?').bind(hash).run().catch(() => {});
+    await store.reserveBytes(env, acct.id, -size).catch(() => {});
+    const cur = await env.DB.prepare('SELECT etag FROM chunks WHERE file_id = ? AND idx = ?').bind(uploadId, idx).first<any>().catch(() => null);
+    return { ok: true, skipped: true, etag: cur?.etag ?? etag };
+  }
 
   return { ok: true, account: acct.name, hash, etag };
 }
