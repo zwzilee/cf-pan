@@ -194,6 +194,21 @@ export default {
         } catch (e: any) {
           const m = e?.message || String(e);
           console.log('tg chunk-batch error: ' + m);
+          // ★ 可重试的错误（断网 / Network connection lost / 5xx / D1 抖）不判死刑：
+          //   同一批消息重新入队，最多 3 轮、每轮隔 20 秒。这条隧道不稳，一片失败就整单失败太浪费——
+          //   尤其是 1GB 的文件传到 50/56 才发现前功尽弃。
+          const permanent = /HTTP 4\d\d|已不在服务器缓存|file_id|不合法|invalid|not found/i.test(m);
+          const rounds = Number((body as any).retry || 0);
+          if (!permanent && rounds < 3 && env.TG_QUEUE) {
+            try {
+              await env.TG_QUEUE.send({ ...(body as any), retry: rounds + 1 }, { delaySeconds: 20 });
+              console.log(`tg chunk-batch 重排第 ${rounds + 1} 轮：${m}`);
+              msg.ack();
+              continue;
+            } catch {
+              /* 重排失败就往下走正常失败流程 */
+            }
+          }
           // 一个文件会被拆成好几批消息，断线时每批都失败 → 只让「抢到失败状态」的那一批说话，
           // 其余静默作废，免得聊天里刷一屏同样的报错。
           const jid = String((body as any).jobId || '');
