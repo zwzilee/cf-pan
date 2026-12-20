@@ -199,8 +199,10 @@ export default {
           const jid = String((body as any).jobId || '');
           let notify = true;
           if (jid) {
+            // notified 是「这个任务已经通知过失败」的硬标记：队列重试、看门狗续跑、
+            // 多批同时失败，都只可能有一批把 notified 从 0 改成 1，所以一个任务只发一条消息。
             const claim = await env.DB.prepare(
-              `UPDATE tg_jobs SET phase='failed', error=?, updated_at=? WHERE id=? AND phase NOT IN ('failed','done')`,
+              `UPDATE tg_jobs SET phase='failed', error=?, updated_at=?, notified=1 WHERE id=? AND notified=0`,
             )
               .bind(m, new Date().toISOString(), jid)
               .run()

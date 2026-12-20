@@ -617,7 +617,7 @@ export async function handleTgUpdate(env: Env, update: any): Promise<any> {
     if (jobId)
       await updateJob(env, jobId, {
         phase: 'downloading', size, chunks_total: total, upload_id: up.uploadId,
-        dl_url: dlUrl, file_base: cfg.fileBase || '', file_secret: cfg.fileSecret || '',
+        dl_url: dlUrl, file_base: cfg.fileBase || '', file_secret: cfg.fileSecret || '', file_id: picked.fileId,
       }).catch(() => {});
 
     // ★ 免费计划单次 invocation 只有 50 个 subrequest，一大文件几十片必然打爆
@@ -644,6 +644,7 @@ export async function handleTgUpdate(env: Env, update: any): Promise<any> {
         folderId: chan.folder_id,
         hasFileContentLen: contentLen > 0,
         filePath: filePath || '',
+        fileId: picked.fileId,
       };
       // ★ 续传：找出已落库的片，只为缺失的片生成批次（已传的跳过，不重复入队）
       const haveRows = await env.DB.prepare('SELECT idx FROM chunks WHERE file_id = ?').bind(up.uploadId).all<any>().catch(() => null);
@@ -745,6 +746,8 @@ export interface TgChunkBatchMsg {
   to: number;
   isLast: boolean;
   filePath?: string;
+  /** TG file_id：404 时用它重新 getFile 换新下载地址（Bot API 重启/清缓存后旧地址会失效） */
+  fileId?: string;
 }
 /**
  * 清理标记表：某文件入库成功后，把服务器本地缓存路径记下来，
@@ -836,6 +839,34 @@ async function putChunkWithRetry(env: Env, uploadId: string, i: number, part: Ar
   throw lastErr;
 }
 
+/**
+ * 下载地址失效（404）时的自救：用 file_id 重新 getFile，把 file_path 换算成新的下载地址。
+ * 本地 Bot API 重启/清理缓存后，旧的 <fileBase>/<token>/videos/file_4.mp4 会 404，
+ * 但 getFile 仍能拿到（重新落盘的）新路径 —— 于是这一片和后面所有片都能继续，不用重发文件。
+ */
+async function refreshDlUrlFromFileId(
+  cfg: { botToken: string; apiBase: string; fileBase: string; fileSecret: string },
+  fileId: string,
+): Promise<string | null> {
+  if (!fileId) return null;
+  try {
+    const r: any = await tgApi(cfg.botToken, 'getFile', { file_id: fileId }, cfg.apiBase);
+    const fp = String(r?.result?.file_path || r?.file_path || '');
+    if (!fp) return null;
+    const marker = `/bot${cfg.botToken}/`;
+    let rel = fp;
+    const mi = rel.indexOf(marker);
+    if (mi >= 0) rel = rel.slice(mi + marker.length);
+    rel = rel.replace(/^.*?(\d+:[A-Za-z0-9_-]+\/)/, '').replace(/^\/+/, '');
+    if (!rel) return null;
+    return cfg.fileBase
+      ? `${cfg.fileBase}/${cfg.botToken}/${rel}`
+      : `${cfg.apiBase.replace(/\/+$/, '')}/file/bot${cfg.botToken}/${rel}`;
+  } catch {
+    return null;
+  }
+}
+
 export async function processChunkBatch(env: Env, m: TgChunkBatchMsg): Promise<void> {
   const cfg = await getTgConfig(env);
   const baseHeaders: Record<string, string> = {};
@@ -914,7 +945,22 @@ export async function processChunkBatch(env: Env, m: TgChunkBatchMsg): Promise<v
     const s = i * m.chunkSize;
     const e = Math.min(m.size, s + m.chunkSize) - 1;
     const t0 = Date.now();
-    const part = await fetchChunkWithRetry(m.dlUrl, baseHeaders, s, e);
+    let part: ArrayBuffer;
+    try {
+      part = await fetchChunkWithRetry(m.dlUrl, baseHeaders, s, e);
+    } catch (err: any) {
+      const msg = String(err?.message || err);
+      if (!/HTTP 404/.test(msg)) throw err;
+      // 旧地址 404：多半是服务器上的 Bot API 重启/清缓存了。重新 getFile 拿新路径，同一片立刻再试一次。
+      const fresh = m.fileId ? await refreshDlUrlFromFileId(cfg as any, m.fileId) : null;
+      if (!fresh || fresh === m.dlUrl)
+        throw new Error(
+          `文件已不在服务器缓存里（HTTP 404）：Bot API 重启或清理过缓存。重新把这个文件发给机器人，就能从已传的分片接着传`,
+        );
+      m.dlUrl = fresh;
+      if (m.jobId) await updateJob(env, m.jobId, { dl_url: fresh } as any).catch(() => {});
+      part = await fetchChunkWithRetry(fresh, baseHeaders, s, e);
+    }
     await putChunkWithRetry(env, m.uploadId, i, part);
     // 每落一片就回写一次：面板 3 秒一拉 + 前端按速率插值，进度条才是「一直在走」而不是几分钟跳一格
     landedN += 1;
@@ -1104,7 +1150,7 @@ export async function resumeJob(env: Env, jobId: string): Promise<{ ok: boolean;
   if (!job) return { ok: false, missing: 0, batches: 0, error: 'job 不存在' };
   if (job.phase === 'done') return { ok: true, missing: 0, batches: 0, done: true };
   const uploadId = job.upload_id;
-  const dlUrl = job.dl_url;
+  let dlUrl = job.dl_url;
   // 卡在 queued 且从未建成上传会话（入队即失败、或旧数据残缺）：无法续传，直接标记失败让面板说实话，
   // 用户重发该文件时 handleTgUpdate 会走全新一轮。
   if (!uploadId && (job.phase === 'queued' || job.phase === 'downloading')) {
@@ -1113,6 +1159,14 @@ export async function resumeJob(env: Env, jobId: string): Promise<{ ok: boolean;
   }
   if (!uploadId) return { ok: false, missing: 0, batches: 0, error: '该 job 未建立上传会话（还没下载阶段）' };
   if (!dlUrl) return { ok: false, missing: 0, batches: 0, error: '该 job 未记录下载地址（旧版本任务无法续传）' };
+  // 本地 Bot API 重启/清缓存后，库里存的旧地址会 404：有 file_id 就先换一个新地址再续传。
+  if (job.file_id) {
+    const fresh = await refreshDlUrlFromFileId((await getTgConfig(env)) as any, String(job.file_id)).catch(() => null);
+    if (fresh) {
+      dlUrl = fresh;
+      await updateJob(env, jobId, { dl_url: fresh } as any).catch(() => {});
+    }
+  }
 
   const up = await env.DB.prepare('SELECT chunk_size, chunks_count, folder_id FROM uploads WHERE id = ?').bind(uploadId).first<any>();
   if (!up) return { ok: false, missing: 0, batches: 0, error: '上传会话不存在' };
@@ -1165,12 +1219,14 @@ export async function resumeJob(env: Env, jobId: string): Promise<{ ok: boolean;
     chatId: String(job.chat_id),
     chanId: '',
     folderId: up.folder_id == null ? null : Number(up.folder_id),
+    fileId: job.file_id ? String(job.file_id) : undefined,
   } as TgChunkBatchMsg;
   if (!env.TG_QUEUE) return { ok: false, missing: missing.length, batches: 0, error: '无队列绑定' };
   for (let b = 0; b < ranges.length; b++) {
     await env.TG_QUEUE.send({ ...common, from: ranges[b].from, to: ranges[b].to, isLast: b === ranges.length - 1 });
   }
-  await updateJob(env, jobId, { phase: 'uploading', chunks_done: have.size, chunks_total: total }).catch(() => {});
+  // 续传时把「已通知失败」重新归零：再挂一次还能再提醒一次，但仍然只提醒一条。
+  await updateJob(env, jobId, { phase: 'uploading', chunks_done: have.size, chunks_total: total, notified: 0 } as any).catch(() => {});
   return { ok: true, missing: missing.length, batches: ranges.length };
 }
 
