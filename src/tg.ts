@@ -893,18 +893,44 @@ export async function processChunkBatch(env: Env, m: TgChunkBatchMsg): Promise<v
   // 已落库的片跳过，只下缺失的（批量并发时前面批次可能已把片传完，避免重复下载与子请求浪费）
   const haveRows = await env.DB.prepare('SELECT idx FROM chunks WHERE file_id = ?').bind(m.uploadId).all<any>().catch(() => null);
   const haveSet = new Set<number>(((haveRows?.results || []) as any[]).map((r) => Number(r.idx)));
+  const agg0 = await env.DB.prepare('SELECT COUNT(*) c, COALESCE(SUM(size),0) b FROM chunks WHERE file_id = ?')
+    .bind(m.uploadId)
+    .first<any>()
+    .catch(() => null);
+  let landedN = Number(agg0?.c || 0);
+  let landedB = Number(agg0?.b || 0);
+  const jr0 = m.jobId
+    ? await env.DB.prepare('SELECT rate_bps FROM tg_jobs WHERE id = ?').bind(m.jobId).first<any>().catch(() => null)
+    : null;
+  let rateBps = Number(jr0?.rate_bps || 0);
 
   for (let i = m.from; i <= m.to; i++) {
     if (haveSet.has(i)) continue;
     const s = i * m.chunkSize;
     const e = Math.min(m.size, s + m.chunkSize) - 1;
+    const t0 = Date.now();
     const part = await fetchChunkWithRetry(m.dlUrl, baseHeaders, s, e);
     await putChunkWithRetry(env, m.uploadId, i, part);
+    // 每落一片就回写一次：面板 3 秒一拉 + 前端按速率插值，进度条才是「一直在走」而不是几分钟跳一格
+    landedN += 1;
+    landedB += part.byteLength;
+    const dt = (Date.now() - t0) / 1000;
+    if (dt > 0.5 && part.byteLength > 0) {
+      const inst = part.byteLength / dt;
+      rateBps = rateBps > 0 ? Math.round(rateBps * 0.35 + inst * 0.65) : Math.round(inst);
+    }
+    if (m.jobId) {
+      await updateJob(env, m.jobId, {
+        phase: 'uploading',
+        chunks_done: landedN,
+        chunks_total: m.total,
+        bytes_done: Math.min(m.size, landedB),
+        rate_bps: rateBps,
+      } as any).catch(() => {});
+    }
   }
 
-  // 上传速率：用最近一段字节增量 / 时间差算瞬时速率，写进 job 让面板实时展示。
-  // 以 job 上已记的 bytes_done + updated_at 作为上一采样点。
-  let rateBps = 0;
+  // 上传速率：再按「最近一段字节增量 / 时间差」校正一次（片内已经写过一遍，这里只是收尾对齐）
   if (m.jobId) {
     const jr = await env.DB.prepare('SELECT bytes_done, rate_bps, updated_at FROM tg_jobs WHERE id = ?').bind(m.jobId).first<any>().catch(() => null);
     const prevBytes = Number(jr?.bytes_done || 0);

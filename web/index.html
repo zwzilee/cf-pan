@@ -1187,12 +1187,12 @@ async function upAggRefresh() {
           const q = j.phase === 'queued';
           const tier = lvlTier(pct);
           const rs = rateStr(j.rate_bps);
-          return `<div class="dl-row" style="grid-template-columns:1fr;gap:8px">
+          return `<div class="dl-row" data-tgjob="${j.id}" style="grid-template-columns:1fr;gap:8px">
             <div class="row" style="justify-content:space-between;gap:10px;align-items:center">
               <div class="nm" style="gap:10px"><span class="ico">${q ? '🕒' : '⬇️'}</span>
-                <div class="t"><b>${esc(j.name)}</b><small>${tgPhaseLabel(j.phase)}${q ? ' · 等待建立下载会话（超过 10 分钟没动静会自动判失败）' : ` · ${j.chunks_done}/${j.chunks_total} 片 · ${bytes(j.bytes_done)} / ${bytes(j.size)}`}${rs ? ` · ⚡ ${rs}` : ''}</small></div></div>
-              <div style="font-weight:650;font-size:15px;min-width:44px;text-align:right;color:${q ? 'inherit' : tier.c1}">${q ? '准备中' : pct + '%'}</div></div>
-            <div style="height:8px;border-radius:99px;background:#0b101a;overflow:hidden"><i style="display:block;height:100%;width:${q ? 4 : pct}%;border-radius:99px;background:linear-gradient(90deg,${tier.c1},${tier.c2});transition:width .5s"></i></div></div>`;
+                <div class="t"><b>${esc(j.name)}</b><small>${tgPhaseLabel(j.phase)}${q ? ' · 等待建立下载会话（超过 10 分钟没动静会自动判失败）' : ` · ${j.chunks_done}/${j.chunks_total} 片 · <span data-tgf="bytes">${bytes(j.bytes_done)} / ${bytes(j.size)}</span>`}${rs ? ` · ⚡ ${rs}` : ''}</small></div></div>
+              <div data-tgf="pct" style="font-weight:650;font-size:15px;min-width:44px;text-align:right;color:${q ? 'inherit' : tier.c1}">${q ? '准备中' : pct + '%'}</div></div>
+            <div style="height:8px;border-radius:99px;background:#0b101a;overflow:hidden"><i data-tgf="bar" style="display:block;height:100%;width:${q ? 4 : pct}%;border-radius:99px;background:linear-gradient(90deg,${tier.c1},${tier.c2});transition:width .4s linear"></i></div></div>`;
         }).join('')
       : '<div class="mut" style="padding:14px 16px">当前没有进行中的任务。</div>';
     // 上传历史（TG 入库 + 面板直传 合并，每文件一条，带来源）
@@ -2780,14 +2780,14 @@ function tgDrawProgress(stats, jobs) {
         const isQueued = j.phase === 'queued';
         const tier = lvlTier(pct);
         const rs = rateStr(j.rate_bps);
-        return `<div class="dl-row" style="grid-template-columns:1fr;gap:9px">
+        return `<div class="dl-row" data-tgjob="${j.id}" style="grid-template-columns:1fr;gap:9px">
           <div class="row" style="justify-content:space-between;gap:10px;align-items:center">
             <div class="nm" style="gap:10px"><span class="ico">${isQueued ? '🕒' : '⬇️'}</span>
               <div class="t"><b>${esc(j.name)}</b>
-              <small>${tgPhaseLabel(j.phase)}${isQueued ? '' : ` · ${j.chunks_done}/${j.chunks_total} 片 · ${bytes(j.bytes_done)} / ${bytes(j.size)}`}${rs ? ` · ⚡ ${rs}` : ''}</small></div></div>
-            <div style="font-weight:650;font-size:15px;min-width:44px;text-align:right;color:${isQueued ? 'inherit' : tier.c1}">${isQueued ? '准备中' : pct + '%'}</div></div>
+              <small>${tgPhaseLabel(j.phase)}${isQueued ? '' : ` · ${j.chunks_done}/${j.chunks_total} 片 · <span data-tgf="bytes">${bytes(j.bytes_done)} / ${bytes(j.size)}</span>`}${rs ? ` · ⚡ ${rs}` : ''}</small></div></div>
+            <div data-tgf="pct" style="font-weight:650;font-size:15px;min-width:44px;text-align:right;color:${isQueued ? 'inherit' : tier.c1}">${isQueued ? '准备中' : pct + '%'}</div></div>
           <div style="height:8px;border-radius:99px;background:#0b101a;overflow:hidden">
-            <i style="display:block;height:100%;width:${isQueued ? 4 : pct}%;border-radius:99px;background:linear-gradient(90deg,${tier.c1},${tier.c2});transition:width .5s"></i></div>
+            <i data-tgf="bar" style="display:block;height:100%;width:${isQueued ? 4 : pct}%;border-radius:99px;background:linear-gradient(90deg,${tier.c1},${tier.c2});transition:width .4s linear"></i></div>
         </div>`;
       }).join('')
     : '<div class="dl-row" style="grid-template-columns:1fr"><span class="mut" style="padding:4px 0">当前没有进行中的任务。</span></div>';
@@ -2843,14 +2843,54 @@ async function renderTgProgress() {
       <button class="btn ghost" onclick="tgProgressRefresh()">🔄 刷新</button></div>
     <div id="tgProg"><div class="mut">加载中…</div></div>`;
   await tgProgressRefresh();
-  // 每 3 秒自动刷一次（页面还在这个视图才继续）
+  // 每 3 秒自动刷一次（页面还在这个视图才继续）；之间由 tgSmoothTick 按速率插值，进度条不会一格一格跳
   tgProgTimer = setInterval(() => { if (tgView === 'progress') tgProgressRefresh(); else clearInterval(tgProgTimer); }, 3000);
+  if (tgSmoothTimer) clearInterval(tgSmoothTimer);
+  tgSmoothTimer = setInterval(tgSmoothTick, 1000);
+}// 进度插值：服务端每落一片才写一次库（大文件一片要好几分钟），
+// 中间这几分钟靠「上次真值 + 速率 × 过去的时间」把数字和进度条推着走，封顶 90 秒防止越跑越远。
+let tgSmooth = {};
+let tgSmoothTimer = null;
+function tgEnsureSmooth() {
+  if (!tgSmoothTimer) tgSmoothTimer = setInterval(tgSmoothTick, 1000);
+}
+function tgSmoothSync(jobs) {
+  const live = {};
+  (jobs || []).forEach((j) => {
+    if (j.phase !== 'uploading' && j.phase !== 'downloading') return;
+    const b = Number(j.bytes_done || 0);
+    const rate = Number(j.rate_bps || 0);
+    const size = Number(j.size || 0);
+    const prev = tgSmooth[j.id];
+    // 字节数没变 → 留住旧时间戳，插值才能继续往前走（否则每 3 秒被打回原位，看着像卡住）
+    live[j.id] = prev && prev.b === b
+      ? { b, rate: rate || prev.rate, size, at: prev.at }
+      : { b, rate, size, at: Date.now() };
+  });
+  tgSmooth = live;
+}
+function tgSmoothTick() {
+  const now = Date.now();
+  document.querySelectorAll('[data-tgjob]').forEach((row) => {
+    const a = tgSmooth[row.getAttribute('data-tgjob')];
+    if (!a || !a.rate || !a.size) return;
+    const grown = Math.min(a.size, a.b + a.rate * Math.min((now - a.at) / 1000, 90));
+    const pct = Math.min(100, (grown / a.size) * 100);
+    const byEl = row.querySelector('[data-tgf="bytes"]');
+    if (byEl) byEl.textContent = `${bytes(grown)} / ${bytes(a.size)}`;
+    const pcEl = row.querySelector('[data-tgf="pct"]');
+    if (pcEl) pcEl.textContent = Math.round(pct) + '%';
+    const barEl = row.querySelector('[data-tgf="bar"]');
+    if (barEl) barEl.style.width = pct + '%';
+  });
 }
 async function tgProgressRefresh() {
   try {
     const d = await api('/api/tg/progress');
     const box = document.getElementById('tgProg');
     if (box) box.innerHTML = tgDrawProgress(d.stats, d.jobs);
+    tgSmoothSync(d.jobs);
+    tgEnsureSmooth();
   } catch (e) { /* ignore */ }
 }
 async function renderTgSettings() {  const d = await api('/api/tg/config');
