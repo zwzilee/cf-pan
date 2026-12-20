@@ -430,6 +430,16 @@ async function route(req: Request, env: Env, ctx?: ExecutionContext): Promise<Re
   if (p === '/api/tg/channels' && m === 'GET') return await tgChannelsHandler(req, env);
   if (p === '/api/tg/channels' && m === 'POST') return await tgChannelCreateHandler(req, env);
   if (p === '/api/tg/progress' && m === 'GET') return await tgProgressHandler(req, env);
+  // 运维口子：带 X-Tg-Secret 头（与 webhook 同一个 tg_secret）即可续传某个任务。
+  // 用途只有一个——远程排障时不用登录后台就能把卡住的任务重新拉起来。
+  if (p === '/api/tg/ops/resume' && m === 'POST') {
+    const sec = await getSetting(env, 'tg_secret').catch(() => '');
+    if (!sec || req.headers.get('X-Tg-Secret') !== sec) return json({ ok: false, error: 'forbidden' }, { status: 403 });
+    const body: any = await req.json().catch(() => ({}));
+    if (!body.jobId) return json({ ok: false, error: 'missing jobId' }, { status: 400 });
+    const r = await continueJob(env, String(body.jobId));
+    return json(r, { status: r.ok ? 200 : 400 });
+  }
   if (p === '/api/upload/history' && m === 'GET') return await uploadHistoryHandler(req, env);
   // 任务控制：续传（暂停/失败/取消都能拉回来续）、暂停、取消（取消会真的释放已落分片）
   if (p === '/api/tg/resume' && m === 'POST') {
