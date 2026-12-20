@@ -583,7 +583,7 @@ export async function handleTgUpdate(env: Env, update: any): Promise<any> {
     }
     size = size0;
 
-    const TG_CHUNK = 25 * 1024 * 1024;
+    const TG_CHUNK = 8 * 1024 * 1024;
     const chunkSize = Math.min(Math.max(Math.min(size, TG_CHUNK), MIN_CHUNK), TG_CHUNK);
     const targetFolder = await ensureChatFolder(env, chan.folder_id, chatId);
 
