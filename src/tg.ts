@@ -794,10 +794,59 @@ async function reconcileJobDone(env: Env, jobId: string, uploadId: string): Prom
  * 处理一批分片（跨多次 Queue 消息，绕开免费计划单次 50 subrequest 上限）。
  * 每批下载 [from,to] 片并 putChunk；更新进度；isLast 时 completeUpload + 回执。
  */
+/** 从 tgfile 拉一片：隧道抖动/5xx 重试 3 次，4xx 直接放弃（重试也没用） */
+async function fetchChunkWithRetry(
+  url: string,
+  headers: Record<string, string>,
+  s: number,
+  e: number,
+  tries = 3,
+): Promise<ArrayBuffer> {
+  let lastErr: any = null;
+  for (let k = 0; k < tries; k++) {
+    let fatal = false;
+    try {
+      const r = await fetch(url, { headers: { ...headers, Range: `bytes=${s}-${e}` } });
+      if (r.ok || r.status === 206) return await r.arrayBuffer();
+      lastErr = new Error(`分块下载失败 HTTP ${r.status}（${s}-${e}）`);
+      fatal = r.status < 500 && r.status !== 429;
+    } catch (err: any) {
+      lastErr = err;
+      const msg = String(err?.message || err);
+      if (/HTTP 4\d\d/.test(msg)) fatal = true;
+    }
+    if (fatal) break;
+    if (k < tries - 1) await new Promise((ok) => setTimeout(ok, 400 * (k + 1)));
+  }
+  throw lastErr;
+}
+
+/** 落一片：putChunk 现在是幂等的（INSERT OR IGNORE），D1 断连重试是安全的 */
+async function putChunkWithRetry(env: Env, uploadId: string, i: number, part: ArrayBuffer, tries = 3): Promise<void> {
+  let lastErr: any = null;
+  for (let k = 0; k < tries; k++) {
+    try {
+      await putChunk(env, uploadId, i, part);
+      return;
+    } catch (err: any) {
+      lastErr = err;
+      if (k < tries - 1) await new Promise((ok) => setTimeout(ok, 500 * (k + 1)));
+    }
+  }
+  throw lastErr;
+}
+
 export async function processChunkBatch(env: Env, m: TgChunkBatchMsg): Promise<void> {
   const cfg = await getTgConfig(env);
   const baseHeaders: Record<string, string> = {};
   if (m.fileBase && m.fileSecret) baseHeaders['X-Tgfile-Secret'] = m.fileSecret;
+
+  // 这个 job 已经判失败了 → 后面还在队列里的批次直接作废。
+  // 否则一个断线的文件会让每个批次各报一次「存入失败」，聊天里刷屏。
+  if (m.jobId) {
+    const jf = await env.DB.prepare('SELECT phase FROM tg_jobs WHERE id = ?').bind(m.jobId).first<any>().catch(() => null);
+    if (jf?.phase === 'failed' || jf?.phase === 'done') return;
+  }
 
   // 会话已被别的批次完成/清掉 → 这一批是重复投递。先对账：如果文件其实已入库，把 job 补齐成 done，
   // 否则直接跳过（避免退出码噪音）。
@@ -849,10 +898,8 @@ export async function processChunkBatch(env: Env, m: TgChunkBatchMsg): Promise<v
     if (haveSet.has(i)) continue;
     const s = i * m.chunkSize;
     const e = Math.min(m.size, s + m.chunkSize) - 1;
-    const r = await fetch(m.dlUrl, { headers: { ...baseHeaders, Range: `bytes=${s}-${e}` } });
-    if (!r.ok && r.status !== 206) throw new Error(`分块下载失败 HTTP ${r.status}（${s}-${e}）`);
-    const part = await r.arrayBuffer();
-    await putChunk(env, m.uploadId, i, part);
+    const part = await fetchChunkWithRetry(m.dlUrl, baseHeaders, s, e);
+    await putChunkWithRetry(env, m.uploadId, i, part);
   }
 
   // 上传速率：用最近一段字节增量 / 时间差算瞬时速率，写进 job 让面板实时展示。

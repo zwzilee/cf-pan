@@ -181,11 +181,36 @@ export default {
         } catch (e: any) {
           const m = e?.message || String(e);
           console.log('tg chunk-batch error: ' + m);
-          try {
-            const c = await getTgConfig(env);
-            if (c.botToken && body.chatId)
-              await tgApi(c.botToken, 'sendMessage', { chat_id: String(body.chatId), text: `❌ 存入失败：${m}` }, c.apiBase);
-          } catch { /* ignore */ }
+          // 一个文件会被拆成好几批消息，断线时每批都失败 → 只让「抢到失败状态」的那一批说话，
+          // 其余静默作废，免得聊天里刷一屏同样的报错。
+          const jid = String((body as any).jobId || '');
+          let notify = true;
+          if (jid) {
+            const claim = await env.DB.prepare(
+              `UPDATE tg_jobs SET phase='failed', error=?, updated_at=? WHERE id=? AND phase NOT IN ('failed','done')`,
+            )
+              .bind(m, new Date().toISOString(), jid)
+              .run()
+              .catch(() => null);
+            notify = !!(claim && (claim.meta?.changes || 0) > 0);
+          }
+          if (notify) {
+            try {
+              const c = await getTgConfig(env);
+              if (c.botToken && body.chatId)
+                await tgApi(
+                  c.botToken,
+                  'sendMessage',
+                  {
+                    chat_id: String(body.chatId),
+                    text: `❌ 存入失败：${m}\n（每片已自动重试 3 次；已传的分片留着，重发这个文件能接着传）`,
+                  },
+                  c.apiBase,
+                );
+            } catch {
+              /* ignore */
+            }
+          }
           msg.ack();
         }
         continue;
