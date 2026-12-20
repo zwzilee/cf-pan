@@ -23,6 +23,9 @@ import {
   handleTgUpdate,
   processChunkBatch,
   resumeJob,
+  pauseJob,
+  continueJob,
+  cancelJob,
   watchdogResume,
   tgApi,
   listChannels,
@@ -401,11 +404,26 @@ async function route(req: Request, env: Env, ctx?: ExecutionContext): Promise<Re
   if (p === '/api/tg/channels' && m === 'POST') return await tgChannelCreateHandler(req, env);
   if (p === '/api/tg/progress' && m === 'GET') return await tgProgressHandler(req, env);
   if (p === '/api/upload/history' && m === 'GET') return await uploadHistoryHandler(req, env);
+  // 任务控制：续传（暂停/失败/取消都能拉回来续）、暂停、取消（取消会真的释放已落分片）
   if (p === '/api/tg/resume' && m === 'POST') {
     await requireAdmin(req, env);
     const body: any = await req.json().catch(() => ({}));
     if (!body.jobId) return json({ ok: false, error: 'missing jobId' }, { status: 400 });
-    const r = await resumeJob(env, String(body.jobId));
+    const r = await continueJob(env, String(body.jobId));
+    return json(r, { status: r.ok ? 200 : 400 });
+  }
+  if (p === '/api/tg/pause' && m === 'POST') {
+    await requireAdmin(req, env);
+    const body: any = await req.json().catch(() => ({}));
+    if (!body.jobId) return json({ ok: false, error: 'missing jobId' }, { status: 400 });
+    const r = await pauseJob(env, String(body.jobId));
+    return json(r, { status: r.ok ? 200 : 400 });
+  }
+  if (p === '/api/tg/cancel' && m === 'POST') {
+    await requireAdmin(req, env);
+    const body: any = await req.json().catch(() => ({}));
+    if (!body.jobId) return json({ ok: false, error: 'missing jobId' }, { status: 400 });
+    const r = await cancelJob(env, String(body.jobId));
     return json(r, { status: r.ok ? 200 : 400 });
   }
   if (seg[0] === 'api' && seg[1] === 'tg' && seg[2] === 'channels' && seg[3] && m === 'PATCH')

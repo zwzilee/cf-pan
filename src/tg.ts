@@ -1,6 +1,6 @@
 import type { Env } from './types';
 import { getSetting, setSetting } from './util';
-import { initUpload, putChunk, completeUpload, MIN_CHUNK, MAX_CHUNK } from './chunk';
+import { initUpload, putChunk, completeUpload, abortUpload, updateUploadHistory, MIN_CHUNK, MAX_CHUNK } from './chunk';
 import { pruneVisits } from './visit';
 
 /**
@@ -284,7 +284,7 @@ export async function jobStats(env: Env): Promise<{ queued: number; active: numb
   const bytesDone = rs.filter((x) => x.phase === 'done').reduce((a, x) => a + Number(x.size || 0), 0);
   return {
     queued: g('queued'),
-    active: g('downloading') + g('uploading') + g('completing'),
+    active: g('downloading') + g('uploading') + g('completing') + g('paused'),
     done: g('done'),
     failed: g('failed'),
     total,
@@ -841,11 +841,11 @@ export async function processChunkBatch(env: Env, m: TgChunkBatchMsg): Promise<v
   const baseHeaders: Record<string, string> = {};
   if (m.fileBase && m.fileSecret) baseHeaders['X-Tgfile-Secret'] = m.fileSecret;
 
-  // 这个 job 已经判失败了 → 后面还在队列里的批次直接作废。
+  // 这个 job 已经判失败/暂停/取消了 → 后面还在队列里的批次直接作废。
   // 否则一个断线的文件会让每个批次各报一次「存入失败」，聊天里刷屏。
   if (m.jobId) {
     const jf = await env.DB.prepare('SELECT phase FROM tg_jobs WHERE id = ?').bind(m.jobId).first<any>().catch(() => null);
-    if (jf?.phase === 'failed' || jf?.phase === 'done') return;
+    if (jf && ['failed', 'done', 'paused', 'cancelled'].includes(String(jf.phase))) return;
   }
 
   // 会话已被别的批次完成/清掉 → 这一批是重复投递。先对账：如果文件其实已入库，把 job 补齐成 done，
@@ -906,6 +906,11 @@ export async function processChunkBatch(env: Env, m: TgChunkBatchMsg): Promise<v
 
   for (let i = m.from; i <= m.to; i++) {
     if (haveSet.has(i)) continue;
+    // 每片之间看一眼状态：暂停/取消/失败就立刻停手，不把这一批传完
+    if (i > m.from) {
+      const st = await env.DB.prepare('SELECT phase FROM tg_jobs WHERE id = ?').bind(m.jobId || '').first<any>().catch(() => null);
+      if (!st || ['paused', 'cancelled', 'failed', 'done'].includes(String(st.phase))) return;
+    }
     const s = i * m.chunkSize;
     const e = Math.min(m.size, s + m.chunkSize) - 1;
     const t0 = Date.now();
@@ -1051,6 +1056,46 @@ export async function cleanupTgCache(env: Env, filePath: string | undefined | nu
 }
 
 /**
+ * 暂停：只改状态，不释放分片。正在跑的那几条队列消息会在每片落库前看一眼状态就自己退出，
+ * 所以不会出现「暂停了还在偷偷传」。
+ */
+export async function pauseJob(env: Env, jobId: string): Promise<{ ok: boolean; error?: string }> {
+  const j = await env.DB.prepare('SELECT phase FROM tg_jobs WHERE id = ?').bind(jobId).first<any>();
+  if (!j) return { ok: false, error: 'job 不存在' };
+  if (j.phase === 'done') return { ok: false, error: '已经完成，不用暂停' };
+  await env.DB.prepare(`UPDATE tg_jobs SET phase='paused', updated_at=? WHERE id=? AND phase<>'done'`)
+    .bind(new Date().toISOString(), jobId)
+    .run()
+    .catch(() => {});
+  return { ok: true };
+}
+
+/** 继续：从暂停/失败拉回 uploading，再补齐缺失分片（已落的分片照旧复用，不重下） */
+export async function continueJob(
+  env: Env,
+  jobId: string,
+): Promise<{ ok: boolean; missing: number; batches: number; done?: boolean; error?: string }> {
+  await env.DB.prepare(`UPDATE tg_jobs SET phase='uploading', error=NULL, updated_at=? WHERE id=? AND phase IN ('paused','failed','cancelled')`)
+    .bind(new Date().toISOString(), jobId)
+    .run()
+    .catch(() => {});
+  return resumeJob(env, jobId);
+}
+
+/** 取消：释放已落的分片（真删存储），任务标 cancelled。等价于「删掉这个任务」 */
+export async function cancelJob(env: Env, jobId: string): Promise<{ ok: boolean; error?: string }> {
+  const j = await env.DB.prepare('SELECT phase, upload_id FROM tg_jobs WHERE id = ?').bind(jobId).first<any>();
+  if (!j) return { ok: false, error: 'job 不存在' };
+  const up = j.upload_id ? String(j.upload_id) : '';
+  if (up) {
+    await abortUpload(env, up).catch(() => {});
+    await updateUploadHistory(env, up, { phase: 'failed', error: '已取消（分片已释放）' }).catch(() => {});
+  }
+  await updateJob(env, jobId, { phase: 'cancelled', error: '已取消（分片已释放）' }).catch(() => {});
+  return { ok: true };
+}
+
+/**
  * 重跑某个 job 的缺失分片（管理接口用）。从 job 里存的 dl_url/file_base 无状态重建批次，
  * 缺片自动补传，全齐则直接完成。返回补发批次数。
  */
@@ -1168,7 +1213,7 @@ export async function watchdogResume(env: Env, chatId: string): Promise<void> {
  *   · queued 且没有上传会话，超过 10 分钟 → 判失败并说清原因（准备阶段就死了，无法续传）
  *   · 有上传会话但会话已消失（已被别的批次完成）→ 对账补 done
  *   · completing 卡住超过 5 分钟（claim 了却没写成）→ 先对账，对不上就退回 uploading 重试
- *   · downloading/uploading 超过 15 分钟没有任何进度更新 → 补发缺失分片；补不动就判失败
+ *   · downloading/uploading 超过 8 分钟没有任何进度更新 → 自动补发缺失分片（不删任务、已落分片全部复用）；补不动才判失败
  * 返回本次被动过的任务数。
  */
 export async function sweepStaleJobs(env: Env): Promise<number> {
@@ -1207,8 +1252,8 @@ export async function sweepStaleJobs(env: Env): Promise<number> {
         }
         continue;
       }
-      // downloading / uploading：长时间零进度
-      if (age > 15 * 60 * 1000) {
+      // downloading / uploading：长时间零进度 → 自动补传（不删任务、已落的分片全部复用）
+      if (age > 8 * 60 * 1000) {
         const r = await resumeJob(env, id).catch((e: any) => ({ ok: false, missing: 0, batches: 0, error: String(e?.message || e) }));
         if (!r?.ok) {
           await updateJob(env, id, { phase: 'failed', error: '任务停滞（长时间没有进度）：' + String((r as any)?.error || '未知原因') + '，请重新发送该文件' });
