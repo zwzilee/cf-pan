@@ -584,21 +584,29 @@ export async function handleTgUpdate(env: Env, update: any): Promise<any> {
     size = size0;
 
     const TG_CHUNK = 8 * 1024 * 1024;
-    const chunkSize = Math.min(Math.max(Math.min(size, TG_CHUNK), MIN_CHUNK), TG_CHUNK);
+    let chunkSize = Math.min(Math.max(Math.min(size, TG_CHUNK), MIN_CHUNK), TG_CHUNK);
     const targetFolder = await ensureChatFolder(env, chan.folder_id, chatId);
 
-    // ★ 续传：同一 chat + 同文件名 + 同大小 + 同 chunkSize 且还在 uploading 的会话，
-    //   直接复用上次的 uploadId，已落库的片 putChunk 会自动 skipped，不重传。
+    // ★ 续传：同一 chat + 同文件名 + 同大小、还在 uploading 的会话就直接复用（已落库的片会自动跳过）。
+    //   **不再要求 chunkSize 相同**——分片尺寸随版本变过（25MB → 8MB），按尺寸匹配等于永远续不上，
+    //   1.35GB 的文件断一次就得从 0 重下。这里挑「已落库片数最多」的那个会话，并沿用它自己的分片尺寸。
     let resumeId = '';
     const prev = await env.DB.prepare(
-      `SELECT id FROM uploads WHERE name = ? AND size = ? AND chunk_size = ? AND status = 'uploading'
-         AND id IN (SELECT upload_id FROM tg_jobs WHERE chat_id = ? AND name = ? ORDER BY created_at DESC LIMIT 3)
-       ORDER BY created_at DESC LIMIT 1`,
+      `SELECT u.id, u.chunk_size, u.chunks_count,
+              (SELECT COUNT(*) FROM chunks WHERE file_id = u.id) have
+         FROM uploads u
+        WHERE u.name = ? AND u.size = ? AND u.status = 'uploading'
+          AND u.id IN (SELECT upload_id FROM tg_jobs WHERE chat_id = ? AND name = ? ORDER BY created_at DESC LIMIT 5)
+        ORDER BY have DESC, u.created_at DESC LIMIT 1`,
     )
-      .bind(picked.name, size, chunkSize, chatId, picked.name)
+      .bind(picked.name, size, chatId, picked.name)
       .first<any>()
       .catch(() => null);
-    if (prev?.id) resumeId = String(prev.id);
+    if (prev?.id) {
+      resumeId = String(prev.id);
+      const cs = Number(prev.chunk_size || 0);
+      if (cs >= MIN_CHUNK && cs <= TG_CHUNK) chunkSize = cs;
+    }
 
     let up: { uploadId: string; chunkSize: number; chunksCount: number };
     let resumed = false;
