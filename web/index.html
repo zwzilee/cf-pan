@@ -431,12 +431,15 @@ const state = {
 async function api(path, opts = {}) {
   // timeoutMs：请求挂了（断网、代理吞包、服务端不响应）也要在有限时间内失败，
   // 否则那条 Promise 永远 pending，上传面板就永远显示「上传中」。
+  // 默认 45 秒硬超时：断网 / 服务端卡死 / 代理吞包时，请求也必须以错误结束，
+  // 否则 Promise 永远 pending，界面就永远停在「加载中」。传 timeoutMs:0 可关掉。
   const { timeoutMs, ...rest } = opts;
+  const tmo = timeoutMs === undefined ? 45000 : timeoutMs;
   let timer = null, ctl = null;
-  if (timeoutMs && !rest.signal && typeof AbortController === 'function') {
+  if (tmo && !rest.signal && typeof AbortController === 'function') {
     ctl = new AbortController();
     rest.signal = ctl.signal;
-    timer = setTimeout(() => { try { ctl.abort(); } catch (e) {} }, timeoutMs);
+    timer = setTimeout(() => { try { ctl.abort(); } catch (e) {} }, tmo);
   }
   try {
     const res = await fetch(path, {
@@ -452,7 +455,8 @@ async function api(path, opts = {}) {
     }
     return ct.includes('json') ? res.json() : res;
   } catch (e) {
-    if (ctl && ctl.signal.aborted) throw new Error(`超时：${Math.round(timeoutMs / 1000)} 秒没有响应`);
+    if (ctl && ctl.signal.aborted) throw new Error(`超时：${Math.round(tmo / 1000)} 秒没有响应`);
+    if (e && e.name === 'TypeError') throw new Error('网络断了或服务不可达（' + path + '）');
     throw e;
   } finally {
     if (timer) clearTimeout(timer);
@@ -463,6 +467,23 @@ function toast(msg, kind = '') {
   $('#toasts').appendChild(t);
   setTimeout(() => { t.style.opacity = 0; t.style.transition = '.3s'; setTimeout(() => t.remove(), 320); }, 2600);
 }
+/* 全局兜底：任何没被 catch 的异常都要「说出来」，别让某一块渲染静默崩掉
+   （上传页那个 paused 未声明就是这么把三块面板依次弄空的）。同一个错 8 秒内只弹一次。 */
+const __errSeen = new Map();
+function reportClientError(msg) {
+  const m = String(msg || '未知错误').slice(0, 200);
+  if (!m || m === 'Script error.') return;
+  const now = Date.now();
+  if (now - (__errSeen.get(m) || 0) < 8000) return;
+  __errSeen.set(m, now);
+  try { console.error('[client error]', msg); } catch (e) {}
+  try { toast('前端出错：' + m, 'err'); } catch (e) {}
+}
+window.addEventListener('error', (ev) => reportClientError(ev.message || (ev.error && ev.error.message)));
+window.addEventListener('unhandledrejection', (ev) => {
+  const r = ev.reason;
+  reportClientError((r && (r.message || r)) || 'Promise 未捕获异常');
+});
 const bytes = (n) => {
   n = Number(n) || 0;
   const u = ['B', 'KB', 'MB', 'GB', 'TB']; let i = 0;
@@ -600,7 +621,8 @@ async function go(view, opts = {}) {
     if (view === 'doc') return await renderDocEditor(opts.id);
     v.innerHTML = `<div class="card" style="padding:22px"><b>未知页面：${esc(view)}</b></div>`;
   } catch (e) {
-    v.innerHTML = `<div class="card" style="padding:22px"><b style="color:#ffb0b3">出错了</b><div class="mut" style="margin-top:6px">${esc(e.message)}</div></div>`;
+    if (box) box.innerHTML = `<div class="card" style="padding:22px"><b style="color:#ffb0b3">出错了</b><div class="mut" style="margin-top:6px">${esc(e.message)}</div>
+      <div class="row" style="gap:8px;margin-top:12px"><button class="btn ghost sm" onclick="go('${view}')">重试</button><button class="btn ghost sm" onclick="location.reload()">刷新整页</button></div></div>`;
   }
   refreshStorage();
 }
@@ -1162,7 +1184,12 @@ async function upAggRefresh() {
   const paint = async () => {
     if (!$('#tgAgg')) { upAggStop(); return; }
     let d;
-    try { d = await api('/api/tg/progress'); } catch (e) { return; }
+    try { d = await api('/api/tg/progress'); } catch (e) {
+      const box = $('#tgAgg');
+      if (box) box.innerHTML = `<div class="mut" style="padding:14px 16px">进度接口出错：${esc(e.message)} <button class="btn ghost sm" style="margin-left:8px" onclick="upAggRefresh()">重试</button></div>`;
+      const s2 = $('#tgStats'); if (s2 && !s2.childElementCount) s2.innerHTML = '';
+      return;
+    }
     const st = d.stats || {}, jobs = d.jobs || [];
     const running = jobs.filter((j) => j.phase === 'downloading' || j.phase === 'uploading' || j.phase === 'completing');
     const queued = jobs.filter((j) => j.phase === 'queued');
@@ -2928,7 +2955,11 @@ async function tgProgressRefresh() {
     if (box) box.innerHTML = tgDrawProgress(d.stats, d.jobs);
     tgSmoothSync(d.jobs);
     tgEnsureSmooth();
-  } catch (e) { /* ignore */ }
+  } catch (e) {
+    const box = document.getElementById('tgProg');
+    if (box) box.innerHTML = `<div class="card" style="padding:22px"><b style="color:#ffb0b3">进度加载失败</b><div class="mut" style="margin-top:6px">${esc(e.message)}</div>
+      <button class="btn ghost sm" style="margin-top:12px" onclick="tgProgressRefresh()">重试</button></div>`;
+  }
 }
 async function renderTgSettings() {  const d = await api('/api/tg/config');
   tgCfg = d.config;

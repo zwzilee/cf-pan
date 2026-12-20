@@ -91,8 +91,12 @@ export default {
     } catch (e: any) {
       if (e instanceof Need || e instanceof HttpError) {
         res = json({ error: e.message }, { status: e.status });
+      } else if (e?.name === 'SyntaxError') {
+        // 请求体不是 JSON（前端手滑 / 代理截断）→ 400，别当服务端故障
+        res = json({ error: '请求体不是合法 JSON' }, { status: 400 });
       } else {
-        res = json({ error: e?.message || String(e) }, { status: 500 });
+        console.log(`route 500: ${req.method} ${reqPath} -> ${e?.stack || e?.message || e}`);
+        res = json({ error: e?.message || String(e), where: reqPath }, { status: 500 });
       }
     }
 
@@ -136,14 +140,20 @@ export default {
   /** 定时任务：每 15 天清一次访问日志（wrangler.toml 的 [triggers] crons） */
   async scheduled(_e: ScheduledController, env: Env, ctx: ExecutionContext): Promise<void> {
     const days = Number(env.VISIT_KEEP_DAYS || (await getSetting(env, 'visit_keep_days')) || 15);
-    const removed = await pruneVisits(env, days);
-    await setSetting(env, 'last_prune', new Date().toISOString());
-    console.log(`visits pruned: ${removed} rows older than ${days} days`);
-    const tr = await expireTrash(env);
-    const up = await expireUploads(env);
-    console.log(`stale uploads dropped: ${up.uploads}`);
-    await setSetting(env, 'last_trash_sweep', new Date().toISOString());
-    console.log(`trash expired: ${tr.files} files / ${tr.folders} folders (keep ${tr.hours}h)`);
+    // 清理这一段各自兜底：任何一步失败都不许把后面的「自愈扫描」一起拖死，
+    // 否则一次 D1 抖动就能让卡住的任务无限期挂着、没人来补片。
+    try {
+      const removed = await pruneVisits(env, days);
+      await setSetting(env, 'last_prune', new Date().toISOString());
+      console.log(`visits pruned: ${removed} rows older than ${days} days`);
+      const tr = await expireTrash(env);
+      const up = await expireUploads(env);
+      console.log(`stale uploads dropped: ${up.uploads}`);
+      await setSetting(env, 'last_trash_sweep', new Date().toISOString());
+      console.log(`trash expired: ${tr.files} files / ${tr.folders} folders (keep ${tr.hours}h)`);
+    } catch (e: any) {
+      console.log('scheduled cleanup fail: ' + (e?.message || e));
+    }
     // 每小时兜底自愈一次：把趴在「准备中/入库中」不动的 TG 任务对账、补传或判失败。
     // 面板也会触发同一次扫描，但用户不开页面时靠这里保证不会无限期挂住。
     const tgFixed = await sweepStaleJobs(env).catch(() => 0);
@@ -1778,7 +1788,16 @@ async function tgProgressHandler(req: Request, env: Env): Promise<Response> {
     lastSweepAt = Date.now();
     await sweepStaleJobs(env).catch(() => 0);
   }
-  return json({ ok: true, stats: await jobStats(env), jobs: await listJobs(env, 80) });
+  // 统计和列表各自兜底：任一查询坏了也让面板拿到另一半，别整页空白（看起来像「任务没了」）。
+  let stats: any, jobs: any[] = [];
+  try { stats = await jobStats(env); } catch (e: any) {
+    console.log('jobStats fail: ' + (e?.message || e));
+    stats = { queued: 0, active: 0, done: 0, failed: 0, total: 0, bytesDone: 0 };
+  }
+  try { jobs = await listJobs(env, 80); } catch (e: any) {
+    console.log('listJobs fail: ' + (e?.message || e));
+  }
+  return json({ ok: true, stats, jobs });
 }
 
 async function uploadHistoryHandler(req: Request, env: Env): Promise<Response> {
